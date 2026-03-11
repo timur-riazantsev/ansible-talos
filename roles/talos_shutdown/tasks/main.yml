@@ -1,0 +1,10 @@
+---
+- name: Shutdown Talos nodes
+  ansible.builtin.shell: |
+    talosctl shutdown \
+      --nodes {{ inventory_hostname }} \
+      --talosconfig {{ playbook_dir }}/{{ talos.output_dir }}/talosconfig \
+      --endpoints {{ talos.control_plane_ip }}
+  delegate_to: localhost
+  become: false
+  tags: [shutdown]

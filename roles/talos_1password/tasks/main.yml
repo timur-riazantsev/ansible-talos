@@ -1,0 +1,56 @@
+---
+# This role saves cluster artifacts to 1Password
+# Creates/updates a single item named {{ talos.cluster_name }}-secrets with all artifacts as attachments
+
+- name: Check if 1Password is configured
+  ansible.builtin.command: op account list
+  delegate_to: localhost
+  register: op_check
+  ignore_errors: true
+  changed_when: false
+  tags: [1password, save]
+
+- name: Skip 1Password tasks if not configured
+  ansible.builtin.debug:
+    msg: "1Password CLI not configured. Skipping artifact storage. Set OP_SERVICE_ACCOUNT_TOKEN to enable."
+  when: op_check.rc != 0
+  tags: [1password, save]
+
+- name: Check if cluster item exists in 1Password
+  ansible.builtin.command: op item get "{{ talos.cluster_name }}-secrets" --vault "{{ op.vault }}" --format json
+  delegate_to: localhost
+  register: existing_item
+  ignore_errors: true
+  changed_when: false
+  when: op_check.rc == 0
+  tags: [1password, save]
+
+- name: Create 1Password item for cluster secrets
+  ansible.builtin.shell: |
+    op item create \
+      --category "Secure Note" \
+      --title "{{ talos.cluster_name }}-secrets" \
+      --vault "{{ op.vault }}" < /dev/null
+  delegate_to: localhost
+  when:
+    - op_check.rc == 0
+    - existing_item.rc != 0
+  tags: [1password, save]
+
+- name: Attach all files to 1Password item
+  ansible.builtin.shell: >
+    op item edit "{{ talos.cluster_name }}-secrets"
+    --vault "{{ op.vault }}"
+    'secrets.yaml[file]={{ playbook_dir }}/{{ talos.secret_file }}'
+    'talosconfig[file]={{ playbook_dir }}/{{ talos.output_dir }}/talosconfig'
+    'kubeconfig[file]={{ playbook_dir }}/{{ talos.output_dir }}/kubeconfig'
+    < /dev/null
+  delegate_to: localhost
+  when: op_check.rc == 0
+  tags: [1password, save]
+
+- name: Display 1Password save status
+  ansible.builtin.debug:
+    msg: "Cluster artifacts saved to 1Password item '{{ talos.cluster_name }}-secrets' in vault '{{ op.vault }}' (secrets.yaml, talosconfig, kubeconfig)"
+  when: op_check.rc == 0
+  tags: [1password, save]

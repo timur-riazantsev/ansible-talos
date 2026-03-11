@@ -1,0 +1,168 @@
+---
+- name: Wait for Talos API to become reachable on Control Plane (Port 50000)
+  wait_for:
+    host: "{{ talos.control_plane_ip }}"
+    port: 50000
+    timeout: 600
+    sleep: 5
+    state: started
+  delegate_to: localhost
+  tags: apply
+
+- name: Wait for Talos API to become reachable on Worker Nodes (Port 50000)
+  wait_for:
+    host: "{{ item }}"
+    port: 50000
+    timeout: 600
+    sleep: 5
+    state: started
+  loop: "{{ groups['worker'] }}"
+  delegate_to: localhost
+  tags: apply
+
+- name: Check if Kubernetes API is already running (cluster configured)
+  wait_for:
+    host: "{{ talos.control_plane_ip }}"
+    port: 6443
+    state: started
+    timeout: 5
+  delegate_to: localhost
+  register: k8s_api_precheck
+  ignore_errors: true
+  tags: apply
+
+- name: Apply Config to Control Plane
+  command: >
+    talosctl apply-config
+    --nodes {{ talos.control_plane_ip }}
+    --endpoints {{ talos.control_plane_ip }}
+    --file {{ talos.output_dir }}/{{ talos.cluster_name }}-{{ talos.node_prefix }}-cp-1.yaml
+    --insecure
+  delegate_to: localhost
+  tags: apply
+  register: apply_cp
+  until: apply_cp.rc == 0
+  retries: 10
+  delay: 10
+  ignore_errors: true
+  when: k8s_api_precheck is failed
+
+- name: Apply Config to Worker Nodes (Incremental)
+  command: >
+    talosctl apply-config
+    --nodes {{ item.1 }}
+    --endpoints {{ talos.control_plane_ip }}
+    --file {{ talos.output_dir }}/{{ talos.cluster_name }}-{{ talos.node_prefix }}-w-{{ item.0 + 1 }}.yaml
+    --insecure
+  with_indexed_items: "{{ groups['worker'] }}"
+  delegate_to: localhost
+  tags: apply
+  register: apply_workers
+  until: apply_workers.rc == 0
+  retries: 10
+  delay: 10
+  ignore_errors: true
+  when: k8s_api_precheck is failed
+
+- name: Wait for API to be ready for Bootstrap
+  pause:
+    seconds: 15
+  tags: bootstrap
+  when: k8s_api_precheck is failed
+
+- name: Check if Kubernetes API is available (indicates bootstrapped cluster)
+  wait_for:
+    host: "{{ talos.control_plane_ip }}"
+    port: 6443
+    state: started
+    timeout: 5
+  delegate_to: localhost
+  register: k8s_api_check
+  ignore_errors: true
+  tags: bootstrap
+  when: k8s_api_precheck is failed
+
+- name: Bootstrap the Cluster
+  command: >
+    talosctl bootstrap
+    --nodes {{ talos.control_plane_ip }}
+    --endpoints {{ talos.control_plane_ip }}
+    --talosconfig {{ talos.output_dir }}/talosconfig
+  delegate_to: localhost
+  when: k8s_api_precheck is failed and k8s_api_check is failed
+  tags: bootstrap
+
+- name: Retrieve Kubeconfig
+  command: >
+    talosctl kubeconfig {{ talos.output_dir }}/kubeconfig
+    --nodes {{ talos.control_plane_ip }}
+    --endpoints {{ talos.control_plane_ip }}
+    --talosconfig {{ talos.output_dir }}/talosconfig
+    --force
+  delegate_to: localhost
+  tags: kubeconfig
+  retries: 6
+  delay: 10
+  register: kubeconfig_result
+  until: kubeconfig_result.rc == 0
+
+- name: Wait for Kubernetes to be ready (up to 3 minutes delay to start)
+  pause:
+    seconds: 30
+  tags: kubeconfig
+
+- name: Add Cilium Helm repo
+  command: helm repo add cilium https://helm.cilium.io/
+  delegate_to: localhost
+  tags: kubeconfig
+
+- name: Update Helm repos
+  command: helm repo update
+  delegate_to: localhost
+  tags: kubeconfig
+
+- name: Install Cilium via Helm
+  command: >
+    helm upgrade --install cilium cilium/cilium
+    --version {{ cilium.version }}
+    --namespace kube-system
+    --set ipam.mode=kubernetes
+    --set kubeProxyReplacement=true
+    --set securityContext.capabilities.ciliumAgent="{CHOWN,KILL,NET_ADMIN,NET_RAW,IPC_LOCK,SYS_ADMIN,SYS_RESOURCE,DAC_OVERRIDE,FOWNER,SETGID,SETUID}"
+    --set securityContext.capabilities.cleanCiliumState="{NET_ADMIN,SYS_ADMIN,SYS_RESOURCE}"
+    --set cgroup.autoMount.enabled=false
+    --set cgroup.hostRoot=/sys/fs/cgroup
+    --set k8sServiceHost=localhost
+    --set k8sServicePort=7445
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  tags: kubeconfig
+  retries: 3
+  delay: 10
+  register: helm_result
+  until: helm_result.rc == 0
+
+- name: Wait for 3 Kubernetes nodes to be registered
+  shell: kubectl get nodes --kubeconfig {{ talos.output_dir }}/kubeconfig --no-headers | wc -l
+  delegate_to: localhost
+  tags: kubeconfig
+  register: nodes_count
+  until: nodes_count.stdout | trim | int >= groups['cluster'] | length
+  retries: 60
+  delay: 10
+
+- name: Wait for all Kubernetes nodes to become Ready
+  command: kubectl wait --for=condition=Ready nodes --all --timeout=600s --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  tags: kubeconfig
+
+- name: Verify cluster nodes using kubectl
+  command: kubectl get nodes -o wide --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  register: kubectl_nodes
+  tags: kubeconfig
+
+- name: Display cluster nodes
+  debug:
+    var: kubectl_nodes.stdout_lines
+  tags: kubeconfig

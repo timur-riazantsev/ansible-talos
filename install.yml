@@ -1,0 +1,163 @@
+---
+# MAIN INSTALLATION PLAYBOOK
+# This playbook performs a clean installation from scratch.
+# Tags: build, render, flash, apply, bootstrap
+
+- name: Stage 1 - Build and Push Talos Installer Image
+  # Performed on the control_plane node (192.168.50.81) via SSH
+  hosts: control_plane
+  become: false
+  gather_facts: false
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  vars_files:
+    - vars.yml
+  vars:
+    # Build dir is relative to user home on the target host
+    build_dir: "{{ ansible_env.HOME | default('~') }}/talos/.build"
+  pre_tasks:
+    - name: Check if Talos is already running (Port 50000)
+      ansible.builtin.wait_for:
+        host: "{{ inventory_hostname }}"
+        port: 50000
+        state: started
+        timeout: 5
+      delegate_to: localhost
+      ignore_errors: true
+      register: talos_port_check
+
+    - name: Set talos_installed fact
+      ansible.builtin.set_fact:
+        talos_installed: "{{ not talos_port_check.failed }}"
+
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+      when: not talos_installed
+
+    - name: Gather facts
+      ansible.builtin.setup:
+      when: not talos_installed
+  roles:
+    - role: talos_build
+      tags: build
+      when: not talos_installed
+
+- name: Stage 2 - Render Talos Configs
+  # Performed locally on your machine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  vars_files:
+    - vars.yml
+  vars:
+    # Set clean_render: true via CLI (-e clean_render=true) to regenerate secrets
+    clean_render: false
+  roles:
+    - role: talos_render
+      tags: render
+
+- name: Stage 3 - Flash Talos onto NVMe
+  # Performed on all cluster nodes via SSH (standard OS expected)
+  # This part includes a reboot to switch to Talos
+  hosts: cluster
+  become: true
+  gather_facts: false
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  vars_files:
+    - vars.yml
+  vars:
+    image_dest: "/tmp/metal-arm64.raw.zst"
+    raw_file: "/tmp/metal-arm64.raw"
+    nvme_dev: "/dev/nvme0n1"
+  pre_tasks:
+    - name: Check if Talos is already running (Port 50000)
+      ansible.builtin.wait_for:
+        host: "{{ inventory_hostname }}"
+        port: 50000
+        state: started
+        timeout: 5
+      delegate_to: localhost
+      become: false
+      ignore_errors: true
+      register: talos_port_check_cluster
+
+    - name: Set talos_installed fact
+      ansible.builtin.set_fact:
+        talos_installed: "{{ not talos_port_check_cluster.failed }}"
+      become: false
+
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+      when: not talos_installed
+
+    - name: Gather facts
+      ansible.builtin.setup:
+      when: not talos_installed
+  roles:
+    - role: talos_flash
+      tags: flash
+      when: not talos_installed
+
+- name: Stage 4 - Apply Configurations & Bootstrap
+  # Performed locally once nodes have rebooted into Talos
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  vars_files:
+    - vars.yml
+  roles:
+    - role: talos_apply
+      tags: [apply, bootstrap, kubeconfig]
+
+- name: Stage 5 - Save Artifacts to 1Password
+  # Performed locally after cluster is ready
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  vars_files:
+    - vars.yml
+  roles:
+    - role: talos_1password
+      tags: [1password, save]
+
+- name: Stage 6 - Install MetalLB (Layer 2)
+  # Performed locally after cluster is bootstrapped and Cilium is running
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  roles:
+    - role: talos_metallb
+      tags: metallb
+
+- name: Stage 7 - Install Traefik (Ingress Controller)
+  # Gets an external IP from MetalLB and handles all inbound HTTP/HTTPS traffic
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  roles:
+    - role: talos_traefik
+      tags: traefik
+
+- name: Stage 8 - Install ArgoCD
+  # Deployed as an internal service, exposed via Traefik Ingress
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  roles:
+    - role: talos_argocd
+      tags: argocd

@@ -1,0 +1,33 @@
+---
+- name: Ensure zstd is installed for decompressing
+  apt:
+    name: zstd
+    state: present
+    update_cache: true
+  become: true
+  tags: [flash, system]
+
+- name: Download Talos raw image
+  get_url:
+    url: "{{ talos.raw_url }}"
+    dest: "{{ image_dest }}"
+  tags: [flash, download]
+
+- name: Decompress the image
+  command: unzstd -f "{{ image_dest }}" -o "{{ raw_file }}"
+  args:
+    creates: "{{ raw_file }}"
+  tags: [flash, decompress]
+
+- name: Write image to NVMe (THIS WILL DESTROY ALL DATA ON NVME)
+  command: dd if="{{ raw_file }}" of="{{ nvme_dev }}" bs=4M status=progress conv=fsync
+  become: true
+  tags: [flash, dd]
+
+- name: Reboot node to boot from NVMe and start Talos
+  shell: sleep 2 && reboot
+  async: 1
+  poll: 0
+  become: true
+  ignore_errors: true
+  tags: [flash, reboot]

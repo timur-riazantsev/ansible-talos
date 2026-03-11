@@ -1,0 +1,17 @@
+all:
+  vars:
+    # SSH user & key for accessing Raspbian/Ubuntu nodes
+    # before they become Talos
+    ansible_user: "rpi"
+    ansible_ssh_private_key_file: "~/.ssh/malinka"
+
+  children:
+    cluster:
+      children:
+        control_plane:
+          hosts:
+            192.168.50.81:
+        worker:
+          hosts:
+            192.168.50.82:
+            192.168.50.83:

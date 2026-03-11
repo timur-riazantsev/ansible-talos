@@ -1,0 +1,70 @@
+---
+# Installs Traefik as the Ingress Controller via Helm.
+# Traefik creates a LoadBalancer service that automatically gets an IP from MetalLB.
+# HTTP (80) is redirected to HTTPS (443), TLS is enabled.
+
+- name: Add Traefik Helm repo
+  command: helm repo add traefik https://helm.traefik.io/traefik
+  delegate_to: localhost
+  changed_when: false
+  tags: traefik
+
+- name: Update Helm repos
+  command: helm repo update
+  delegate_to: localhost
+  changed_when: false
+  tags: traefik
+
+- name: Ensure traefik namespace exists
+  shell: >
+    kubectl create namespace traefik
+    --dry-run=client -o yaml
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+    | kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f -
+  delegate_to: localhost
+  tags: traefik
+
+- name: Label traefik namespace for PodSecurity (privileged)
+  command: >
+    kubectl label namespace traefik
+    pod-security.kubernetes.io/enforce=privileged
+    pod-security.kubernetes.io/audit=privileged
+    pod-security.kubernetes.io/warn=privileged
+    --overwrite
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  tags: traefik
+
+- name: Install Traefik via Helm
+  command: >
+    helm upgrade --install traefik traefik/traefik
+    --namespace traefik
+    --version {{ traefik.chart_version }}
+    --set ports.web.port=8000
+    --set ports.websecure.port=8443
+    --set additionalArguments="{--entrypoints.web.http.redirections.entrypoint.to=websecure,--entrypoints.web.http.redirections.entrypoint.scheme=https}"
+    --wait
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  register: traefik_helm
+  retries: 3
+  delay: 15
+  until: traefik_helm.rc == 0
+  tags: traefik
+
+- name: Wait for Traefik to get an external IP from MetalLB
+  shell: >
+    kubectl get svc traefik -n traefik
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+    -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+  delegate_to: localhost
+  register: traefik_ip
+  until: traefik_ip.stdout != ""
+  retries: 30
+  delay: 10
+  tags: traefik
+
+- name: Display Traefik external IP
+  debug:
+    msg: "Traefik external IP (entry point for all ingress traffic): {{ traefik_ip.stdout }}"
+  tags: traefik

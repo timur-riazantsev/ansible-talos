@@ -1,0 +1,197 @@
+---
+# UPGRADE PLAYBOOK
+# This playbook performs in-place upgrades of the entire Talos infrastructure stack.
+# Upgrades: Talos OS, MetalLB, Traefik, ArgoCD
+# Uses existing configurations for stability (clean_render: false).
+
+- name: Stage 1 - Upgrade Talos OS
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    clean_render: false
+  tasks:
+    - name: Ensure target build directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_env.HOME }}/talos/.build"
+        state: directory
+
+    - name: Build Upgraded Talos installer image via Docker Locally
+      ansible.builtin.command: >
+        docker run --rm --tty --volume {{ ansible_env.HOME }}/talos/.build:/out
+        "ghcr.io/talos-rpi5/imager:{{ talos.imager_tag }}" installer
+        --arch arm64
+        --overlay-image "{{ talos.overlay }}"
+        --overlay-name rpi5
+        --system-extension-image "{{ extensions.iscsi }}"
+        --system-extension-image "{{ extensions.util_linux }}"
+      args:
+        chdir: "{{ playbook_dir }}"
+
+    - name: Push Upgraded Talos installer image to registry via Docker
+      ansible.builtin.shell: |
+        LOADED_IMAGE=$(docker load -i {{ ansible_env.HOME }}/talos/.build/installer-arm64.tar | grep -oP 'Loaded image: \K.*')
+        docker tag $LOADED_IMAGE {{ registry.image }}:{{ talos.installer_tag }}
+        docker push {{ registry.image }}:{{ talos.installer_tag }}
+      args:
+        chdir: "{{ playbook_dir }}"
+
+    - name: Update configurations using talos_render role
+      ansible.builtin.include_role:
+        name: talos_render
+
+    - name: Apply New Config to all nodes (No-Reboot mode)
+      ansible.builtin.command: >
+        talosctl apply-config
+        --nodes "{{ item.node }}"
+        --endpoints "{{ item.endpoint }}"
+        --file "{{ talos.output_dir }}/{{ item.file }}"
+        --talosconfig {{ talos.output_dir }}/talosconfig
+        --mode no-reboot
+      loop:
+        - { node: "192.168.50.81", endpoint: "192.168.50.81", file: "malinki-malinka-cp-1.yaml" }
+        - { node: "192.168.50.82", endpoint: "192.168.50.82", file: "malinki-malinka-w-1.yaml" }
+        - { node: "192.168.50.83", endpoint: "192.168.50.83", file: "malinki-malinka-w-2.yaml" }
+      args:
+        chdir: "{{ playbook_dir }}"
+
+    - name: Trigger Talos OS Upgrade (Staged)
+      ansible.builtin.command: >
+        talosctl upgrade
+        --image "{{ registry.image }}:{{ talos.installer_tag }}"
+        --nodes "{{ item }}"
+        --endpoints "192.168.50.81"
+        --talosconfig {{ talos.output_dir }}/talosconfig
+        --stage
+      loop:
+        - "192.168.50.81"
+        - "192.168.50.82"
+        - "192.168.50.83"
+      args:
+        chdir: "{{ playbook_dir }}"
+
+- name: Stage 2 - Upgrade MetalLB
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Update Helm repos
+      ansible.builtin.command: helm repo update
+      delegate_to: localhost
+      tags: metallb
+
+    - name: Upgrade MetalLB via Helm
+      ansible.builtin.command: >
+        helm upgrade metallb metallb/metallb
+        --namespace metallb-system
+        --version {{ metallb.chart_version }}
+        --wait
+        --timeout 5m
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: metallb_upgrade
+      retries: 3
+      delay: 15
+      until: metallb_upgrade.rc == 0
+      tags: metallb
+
+    - name: Verify MetalLB pods after upgrade
+      ansible.builtin.command: >
+        kubectl get pods -n metallb-system
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: metallb_pods
+      tags: metallb
+
+    - name: Display MetalLB pods status
+      ansible.builtin.debug:
+        var: metallb_pods.stdout_lines
+      tags: metallb
+
+- name: Stage 3 - Upgrade Traefik
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Update Helm repos
+      ansible.builtin.command: helm repo update
+      delegate_to: localhost
+      tags: traefik
+
+    - name: Upgrade Traefik via Helm
+      ansible.builtin.command: >
+        helm upgrade traefik traefik/traefik
+        --namespace traefik
+        --version {{ traefik.chart_version }}
+        --set ports.web.port=8000
+        --set ports.websecure.port=8443
+        --set additionalArguments="{--entrypoints.web.http.redirections.entrypoint.to=websecure,--entrypoints.web.http.redirections.entrypoint.scheme=https}"
+        --wait
+        --timeout 5m
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: traefik_upgrade
+      retries: 3
+      delay: 15
+      until: traefik_upgrade.rc == 0
+      tags: traefik
+
+    - name: Verify Traefik pod after upgrade
+      ansible.builtin.command: >
+        kubectl get pods -n traefik
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: traefik_pods
+      tags: traefik
+
+    - name: Display Traefik pod status
+      ansible.builtin.debug:
+        var: traefik_pods.stdout_lines
+      tags: traefik
+
+- name: Stage 4 - Upgrade ArgoCD
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Update Helm repos
+      ansible.builtin.command: helm repo update
+      delegate_to: localhost
+      tags: argocd
+
+    - name: Upgrade ArgoCD via Helm
+      ansible.builtin.command: >
+        helm upgrade argocd argo/argo-cd
+        --namespace argocd
+        --version {{ argocd.chart_version }}
+        --set server.extraArgs={--insecure}
+        --wait
+        --timeout 5m
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: argocd_upgrade
+      retries: 3
+      delay: 15
+      until: argocd_upgrade.rc == 0
+      tags: argocd
+
+    - name: Verify ArgoCD pods after upgrade
+      ansible.builtin.command: >
+        kubectl get pods -n argocd
+        --kubeconfig {{ talos.output_dir }}/kubeconfig
+      delegate_to: localhost
+      register: argocd_pods
+      tags: argocd
+
+    - name: Display ArgoCD pods status
+      ansible.builtin.debug:
+        var: argocd_pods.stdout_lines
+      tags: argocd

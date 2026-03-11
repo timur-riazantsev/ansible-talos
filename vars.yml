@@ -1,0 +1,71 @@
+# Docker Registry Settings
+# Credentials loaded from 1Password via lookup
+registry:
+  user: >-
+    {{ lookup('pipe', 'OP_SERVICE_ACCOUNT_TOKEN="'
+    ~ op.OP_SERVICE_ACCOUNT_TOKEN
+    ~ '" op read "op://' ~ op.vault ~ '/' ~ op.docker_item ~ '/username"') }}
+  pat: >-
+    {{ lookup('pipe', 'OP_SERVICE_ACCOUNT_TOKEN="'
+    ~ op.OP_SERVICE_ACCOUNT_TOKEN
+    ~ '" op read "op://' ~ op.vault ~ '/' ~ op.docker_item ~ '/credential"') }}
+  image: "mozartua/talos-installer"
+
+# Talos current stack
+talos:
+  cluster_name: "malinki"
+  node_prefix: "malinka"
+  version: "v1.11.5"
+  imager_tag: "v1.11.5-1-gfe840f161"
+  overlay: "ghcr.io/talos-rpi5/sbc-raspberrypi5:7d04484-v1.11.0-1-g34f19c2"
+  installer_tag: "v1.11.5-1"
+  raw_url: "https://github.com/talos-rpi5/talos-builder/releases/download/v1.11.5/metal-arm64.raw.zst"
+  output_dir: "talos-files"
+  config_file: "talos-files/talosconfig.yaml"
+  secret_file: "talos-files/secrets.yaml"
+  control_plane_ip: "192.168.50.81"
+
+# Extensions
+extensions:
+  iscsi: "ghcr.io/siderolabs/iscsi-tools:v0.2.0"
+  util_linux: "ghcr.io/siderolabs/util-linux-tools:2.41.2"
+
+# Cilium config
+cilium:
+  version: "1.16.1"
+
+# MetalLB config (Layer 2 mode)
+metallb:
+  chart_version: "0.15.3"
+  # Free IP range in your LAN not assigned by DHCP
+  ip_pool_start: "192.168.50.200"
+  ip_pool_end: "192.168.50.210"
+
+# Traefik Ingress Controller
+traefik:
+  chart_version: "39.0.2"
+
+# ArgoCD
+argocd:
+  chart_version: "9.4.6"
+  # Domain for ArgoCD web UI — must resolve to one of metallb IPs (DNS or /etc/hosts)
+  domain: "argocd.local.lab"
+  # Git organization SSH URL prefix — used as repo-creds template (all repos under this org)
+  git_org_url: "git@192.168.50.100:mozart"
+  # 1Password item name where ArgoCD credentials are stored
+  op_item: "malinki-argocd"
+  # Local paths for generated SSH keys (relative to playbook_dir)
+  ssh_key_path: "talos-files/argocd-repo-key"
+
+# 1Password references (op:// format)
+# OP_SERVICE_ACCOUNT_TOKEN is loaded from .env file (see .env.example)
+op:
+  OP_SERVICE_ACCOUNT_TOKEN: "{{ lookup('env', 'OP_SERVICE_ACCOUNT_TOKEN') }}"
+  # Vault where secrets are stored
+  vault: "infra"
+
+  # Docker Registry item name (fields: username, credential)
+  docker_item: "Ansible Docker Registry"
+
+  # SSH Key item name (field: private_key)
+  ssh_item: "malinka"

@@ -1,0 +1,25 @@
+---
+# Ansible-lint configuration for Talos Kubernetes Pipeline
+
+# Exclude generated/output files
+exclude_paths:
+  - talos-files/
+  - talos/
+  - .env
+
+# This project heavily uses shell/command modules to orchestrate
+# external CLIs (talosctl, talhelper, helm, op, dd).
+# These rules are not applicable here.
+skip_list:
+  # shell/command usage is the core pattern of this project
+  - command-instead-of-shell
+  - command-instead-of-module
+  - no-changed-when
+  # risky shell commands (dd, reboot) are intentional
+  - risky-shell-pipe
+  # vars_files used at playbook level
+  - var-naming[no-role-prefix]
+
+warn_list:
+  - name[missing]
+  - yaml[line-length]

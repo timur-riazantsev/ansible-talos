@@ -1,0 +1,102 @@
+---
+- name: Destroy old talosconfig.yaml to ensure fresh run if clean
+  file:
+    path: "{{ playbook_dir }}/{{ talos.config_file }}"
+    state: absent
+  when: clean_render | default(false)
+  delegate_to: localhost
+  tags: [render, clean]
+
+- name: Ensure target directory exists
+  file:
+    path: "{{ playbook_dir }}/{{ talos.output_dir }}"
+    state: directory
+  delegate_to: localhost
+  tags: [render]
+
+- name: Create talosconfig.yaml from template
+  copy:
+    dest: "{{ playbook_dir }}/{{ talos.config_file }}"
+    content: |
+      clusterName: {{ talos.cluster_name }}
+      endpoint: https://192.168.50.81:6443
+      kubernetesVersion: v1.30.0
+      talosVersion: {{ talos.version }}
+      allowSchedulingOnMasters: true
+      nodes:
+      {% for cp in groups['control_plane'] %}
+        - hostname: {{ talos.node_prefix }}-cp-{{ loop.index }}
+          ipAddress: {{ hostvars[cp].ansible_host | default(cp) }}
+          installDisk: /dev/nvme0n1
+          controlPlane: true
+          userVolumes: &user-volumes
+            - name: persistent-data
+              provisioning:
+                diskSelector:
+                  match: disk.transport == "nvme"
+                minSize: 200GiB
+                grow: true
+          volumes: &volumes
+            - name: EPHEMERAL
+              provisioning:
+                diskSelector:
+                  match: disk.transport == "nvme"
+                minSize: 50GiB
+                maxSize: 50GiB
+      {% endfor %}
+      {% for w in groups['worker'] %}
+        - hostname: {{ talos.node_prefix }}-w-{{ loop.index }}
+          ipAddress: {{ hostvars[w].ansible_host | default(w) }}
+          installDisk: /dev/nvme0n1
+          controlPlane: false
+          userVolumes: *user-volumes
+          volumes: *volumes
+      {% endfor %}
+      patches:
+        - |
+          machine:
+            install:
+              image: {{ registry.image }}:{{ talos.installer_tag }}
+          cluster:
+            network:
+              cni:
+                name: none
+            proxy:
+              disabled: true
+  delegate_to: localhost
+  tags: [render, config]
+
+- name: Remove existing secrets.yaml for fresh install
+  file:
+    path: "{{ playbook_dir }}/{{ talos.secret_file }}"
+    state: absent
+  when: clean_render | default(false)
+  delegate_to: localhost
+  tags: [render, clean, secrets]
+
+- name: Check if secrets.yaml exists
+  stat:
+    path: "{{ playbook_dir }}/{{ talos.secret_file }}"
+  register: secret_file_stat
+  delegate_to: localhost
+  tags: [render, secrets]
+
+- name: Generate secrets.yaml if missing
+  shell: talhelper gensecret > {{ talos.secret_file }}
+  args:
+    chdir: "{{ playbook_dir }}"
+  when: not secret_file_stat.stat.exists
+  delegate_to: localhost
+  tags: [render, secrets]
+
+- name: Generate configurations with talhelper
+  command: >
+    talhelper genconfig
+    --config-file {{ talos.config_file }}
+    --no-gitignore
+    --out-dir {{ talos.output_dir }}
+    --secret-file {{ talos.secret_file }}
+  args:
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  tags: [render]

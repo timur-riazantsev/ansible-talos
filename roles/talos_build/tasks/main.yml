@@ -1,0 +1,42 @@
+---
+# This role handles the creation of a custom Talos installer image
+# containing specific raspberry pi 5 overlays and system extensions.
+
+- name: Ensure python3-docker is installed
+  become: true
+  apt:
+    name: python3-docker
+    state: present
+    update_cache: true
+
+- name: Ensure build directory exists
+  file:
+    path: "{{ build_dir }}"
+    state: directory
+
+- name: Build custom Talos installer image via Docker
+  command: >
+    docker run --rm --tty --volume {{ build_dir }}:/out
+    "ghcr.io/talos-rpi5/imager:{{ talos.imager_tag }}" installer
+    --arch arm64
+    --overlay-image "{{ talos.overlay }}"
+    --overlay-name rpi5
+    --system-extension-image "{{ extensions.iscsi }}"
+    --system-extension-image "{{ extensions.util_linux }}"
+  args:
+    creates: "{{ build_dir }}/installer-arm64.tar"
+
+- name: Registry login via Dockerhub
+  command: docker login index.docker.io -u {{ registry.user }} -p {{ registry.pat }}
+
+- name: Load installer tarball into local Docker images for tagging
+  command: docker load -i {{ build_dir }}/installer-arm64.tar
+  register: docker_load_output
+
+- name: Tag and rename the loaded image for your registry
+  shell: |
+    LOADED_IMAGE=$(echo "{{ docker_load_output.stdout }}" | grep -oP 'Loaded image: \K.*')
+    docker tag $LOADED_IMAGE {{ registry.image }}:{{ talos.installer_tag }}
+
+- name: Push specialized installer image to registry
+  command: docker push {{ registry.image }}:{{ talos.installer_tag }}

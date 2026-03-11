@@ -1,0 +1,211 @@
+---
+# Installs ArgoCD via Helm with --insecure flag so Traefik can terminate TLS.
+# Generates SSH key pair BEFORE install and registers it as repo-creds Secret.
+# Saves credentials to 1Password item.
+
+# ─── Step 1: Generate SSH key pair BEFORE Helm install ───────────────────────
+
+- name: Check if ArgoCD SSH key already exists
+  stat:
+    path: "{{ playbook_dir }}/{{ argocd.ssh_key_path }}"
+  delegate_to: localhost
+  register: argocd_ssh_key_stat
+  tags: argocd
+
+- name: Generate SSH key pair for ArgoCD git access (ed25519)
+  command: >
+    ssh-keygen -t ed25519
+    -C "argocd@{{ talos.cluster_name }}"
+    -f {{ playbook_dir }}/{{ argocd.ssh_key_path }}
+    -N ""
+  delegate_to: localhost
+  when: not argocd_ssh_key_stat.stat.exists
+  tags: argocd
+
+- name: Read SSH private key
+  slurp:
+    src: "{{ playbook_dir }}/{{ argocd.ssh_key_path }}"
+  delegate_to: localhost
+  register: argocd_ssh_privkey
+  tags: argocd
+
+- name: Read SSH public key
+  slurp:
+    src: "{{ playbook_dir }}/{{ argocd.ssh_key_path }}.pub"
+  delegate_to: localhost
+  register: argocd_ssh_pubkey
+  tags: argocd
+
+# ─── Step 2: Helm repo and install ───────────────────────────────────────────
+
+- name: Add ArgoCD Helm repo
+  command: helm repo add argo https://argoproj.github.io/argo-helm
+  delegate_to: localhost
+  changed_when: false
+  tags: argocd
+
+- name: Update Helm repos
+  command: helm repo update
+  delegate_to: localhost
+  changed_when: false
+  tags: argocd
+
+- name: Ensure argocd namespace exists
+  shell: >
+    kubectl create namespace argocd
+    --dry-run=client -o yaml
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+    | kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f -
+  delegate_to: localhost
+  tags: argocd
+
+- name: Install ArgoCD via Helm
+  command: >
+    helm upgrade --install argocd argo/argo-cd
+    --namespace argocd
+    --version {{ argocd.chart_version }}
+    --set server.extraArgs={--insecure}
+    --wait
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  register: argocd_helm
+  retries: 3
+  delay: 15
+  until: argocd_helm.rc == 0
+  tags: argocd
+
+# ─── Step 3: Ingress ──────────────────────────────────────────────────────────
+
+- name: Apply Traefik Ingress for ArgoCD
+  shell: |
+    kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f - <<'EOF'
+    apiVersion: networking.k8s.io/v1
+    kind: Ingress
+    metadata:
+      name: argocd-server-ingress
+      namespace: argocd
+      annotations:
+        kubernetes.io/ingress.class: traefik
+        traefik.ingress.kubernetes.io/router.tls: "true"
+    spec:
+      rules:
+      - host: {{ argocd.domain }}
+        http:
+          paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: argocd-server
+                port:
+                  number: 80
+    EOF
+  args:
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  tags: argocd
+
+# ─── Step 4: Register SSH key as ArgoCD repo-creds template ──────────────────
+
+- name: Create ArgoCD repo-creds Secret with SSH private key
+  shell: |
+    kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f - <<EOF
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: argocd-repo-creds-git
+      namespace: argocd
+      labels:
+        argocd.argoproj.io/secret-type: repo-creds
+    type: Opaque
+    stringData:
+      type: git
+      url: {{ argocd.git_org_url }}
+      sshPrivateKey: |
+    $(cat {{ playbook_dir }}/{{ argocd.ssh_key_path }} | sed 's/^/    /')
+    EOF
+  args:
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  tags: argocd
+
+# ─── Step 5: Get admin password ──────────────────────────────────────────────
+
+- name: Retrieve ArgoCD admin password
+  shell: >
+    kubectl -n argocd get secret argocd-initial-admin-secret
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+    -o jsonpath="{.data.password}" | base64 -d
+  delegate_to: localhost
+  register: argocd_password
+  tags: argocd
+
+# ─── Step 6: Save to 1Password ───────────────────────────────────────────────
+
+- name: Check if 1Password is configured
+  command: op account list
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  delegate_to: localhost
+  register: op_check
+  failed_when: false
+  changed_when: false
+  tags: argocd
+
+- name: Check if ArgoCD item already exists in 1Password
+  shell: >
+    op item get "{{ argocd.op_item }}" --vault "{{ op.vault }}" --format json
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  delegate_to: localhost
+  register: op_argocd_exists
+  failed_when: false
+  changed_when: false
+  when: op_check.rc == 0
+  tags: argocd
+
+- name: Create 1Password item for ArgoCD
+  shell: >
+    op item create
+    --category "Login"
+    --title "{{ argocd.op_item }}"
+    --vault "{{ op.vault }}"
+    --url "https://{{ argocd.domain }}"
+    "username=admin"
+    "password={{ argocd_password.stdout }}"
+    "git_org_url={{ argocd.git_org_url }}"
+    "ssh_public_key={{ argocd_ssh_pubkey.content | b64decode | trim }}"
+    < /dev/null
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  delegate_to: localhost
+  when: op_check.rc == 0 and op_argocd_exists.rc != 0
+  ignore_errors: true
+  tags: argocd
+
+- name: Update 1Password item with SSH private key file
+  shell: >
+    op item edit "{{ argocd.op_item }}"
+    --vault "{{ op.vault }}"
+    'ssh_private_key[file]={{ playbook_dir }}/{{ argocd.ssh_key_path }}'
+    < /dev/null
+  environment:
+    OP_SERVICE_ACCOUNT_TOKEN: "{{ op.OP_SERVICE_ACCOUNT_TOKEN }}"
+  delegate_to: localhost
+  when: op_check.rc == 0
+  ignore_errors: true
+  tags: argocd
+
+# ─── Step 7: Display results ─────────────────────────────────────────────────
+
+- name: Display ArgoCD access info
+  debug:
+    msg:
+      - "ArgoCD URL      : https://{{ argocd.domain }}"
+      - "Login           : admin"
+      - "Password        : {{ argocd_password.stdout }}"
+      - "Git org URL     : {{ argocd.git_org_url }}"
+      - "SSH Public Key  : {{ argocd_ssh_pubkey.content | b64decode | trim }}"
+      - "                  ↳ Add as Deploy Key in your GitHub repositories"
+      - "1Password item  : {{ argocd.op_item }} (vault: {{ op.vault }})"
+  tags: argocd

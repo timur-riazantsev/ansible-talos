@@ -1,0 +1,21 @@
+# Local secrets — never commit these
+.env
+
+# Talos & Kubernetes secrets — never commit these
+talos-files/secrets.yaml
+talos-files/talosconfig
+talos-files/talosconfig.yaml
+talos-files/kubeconfig
+talos-files/*.yaml
+talos-files/taloscon
+
+# ArgoCD SSH keys — never commit these
+talos-files/argocd-repo-key
+talos-files/argocd-repo-key.pub
+
+# Local build artifacts
+talos/.build/
+.rendered/
+
+# Ansible temp files
+*.retry

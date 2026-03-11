@@ -1,0 +1,89 @@
+---
+# Installs MetalLB via Helm in Layer 2 mode and configures an IP address pool.
+# --wait ensures CRDs are registered before the IPAddressPool/L2Advertisement step.
+
+- name: Add MetalLB Helm repo
+  command: helm repo add metallb https://metallb.github.io/metallb
+  delegate_to: localhost
+  changed_when: false
+  tags: metallb
+
+- name: Update Helm repos
+  command: helm repo update
+  delegate_to: localhost
+  changed_when: false
+  tags: metallb
+
+- name: Ensure metallb-system namespace exists
+  shell: >
+    kubectl create namespace metallb-system
+    --dry-run=client -o yaml
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+    | kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f -
+  delegate_to: localhost
+  tags: metallb
+
+- name: Label metallb-system namespace for PodSecurity (privileged)
+  command: >
+    kubectl label namespace metallb-system
+    pod-security.kubernetes.io/enforce=privileged
+    pod-security.kubernetes.io/audit=privileged
+    pod-security.kubernetes.io/warn=privileged
+    --overwrite
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  tags: metallb
+
+- name: Install MetalLB via Helm
+  command: >
+    helm upgrade --install metallb metallb/metallb
+    --namespace metallb-system
+    --version {{ metallb.chart_version }}
+    --wait
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  register: metallb_helm
+  retries: 3
+  delay: 15
+  until: metallb_helm.rc == 0
+  tags: metallb
+
+- name: Apply MetalLB IPAddressPool and L2Advertisement
+  shell: |
+    kubectl apply --kubeconfig {{ talos.output_dir }}/kubeconfig -f - <<'EOF'
+    ---
+    apiVersion: metallb.io/v1beta1
+    kind: IPAddressPool
+    metadata:
+      name: rpi-cluster-pool
+      namespace: metallb-system
+    spec:
+      addresses:
+        - {{ metallb.ip_pool_start }}-{{ metallb.ip_pool_end }}
+    ---
+    apiVersion: metallb.io/v1beta1
+    kind: L2Advertisement
+    metadata:
+      name: rpi-cluster-l2-adv
+      namespace: metallb-system
+    spec:
+      ipAddressPools:
+        - rpi-cluster-pool
+    EOF
+  args:
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  tags: metallb
+
+- name: Verify MetalLB pods are running
+  command: >
+    kubectl get pods -n metallb-system
+    --kubeconfig {{ talos.output_dir }}/kubeconfig
+  delegate_to: localhost
+  register: metallb_pods
+  tags: metallb
+
+- name: Display MetalLB pods status
+  debug:
+    var: metallb_pods.stdout_lines
+  tags: metallb
