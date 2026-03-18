@@ -19,3 +19,4 @@ talos/.build/
 
 # Ansible temp files
 *.retry
+.claude/
